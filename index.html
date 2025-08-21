@@ -1,0 +1,493 @@
+<!DOCTYPE html>
+<html lang="sw">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Kavishe Voice Lab — v3 (Pitch independent)</title>
+
+<!-- soundtouch-js CDN -->
+<script src="https://cdn.jsdelivr.net/gh/also/soundtouch-js@master/dist/soundtouch.min.js"></script>
+
+<style>
+  :root{--bg:#f1f5f9;--card:#fff;--primary:#0ea5a6;--muted:#475569}
+  body{font-family:system-ui,-apple-system,Segoe UI,Roboto,"Helvetica Neue",Arial;background:var(--bg);color:#0f172a;margin:12px}
+  .card{max-width:980px;margin:12px auto;background:var(--card);padding:16px;border-radius:12px;box-shadow:0 8px 30px rgba(2,6,23,0.06)}
+  h1{margin:0 0 6px;font-size:20px}
+  label{display:block;margin-top:10px;font-weight:700}
+  .controls{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:10px}
+  input[type=range]{width:100%}
+  select,input[type=file],button{padding:10px;border-radius:8px;border:1px solid #e6eef2}
+  button{background:var(--primary);color:white;border:0;font-weight:700;cursor:pointer}
+  button.secondary{background:#475569}
+  .row{display:flex;gap:8px;align-items:center;margin-top:8px;flex-wrap:wrap}
+  audio{width:100%;margin-top:8px}
+  .small{font-size:13px;color:var(--muted)}
+  .preset-grid{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
+  .preset-grid button{background:#eef2f2;color:#0f172a;padding:8px;border-radius:8px;border:1px solid #cfe3e2;cursor:pointer}
+  .status{margin-top:8px;font-weight:700;color:#0f172a}
+  .note{font-size:13px;color:#6b7280;margin-top:6px}
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>Kavishe Voice Lab — v3 (Pitch independent)</h1>
+  <div class="small">Pakia au rekodi, tumia slider za Pitch na Speed. Bonyeza <strong>Play</strong> ili kusikiliza na <strong>Render & Download WAV</strong> kupakua faili iliyorekebishwa.</div>
+
+  <label>Pakia audio (mp3/wav/m4a)</label>
+  <input id="fileInput" type="file" accept="audio/*">
+
+  <div class="row">
+    <button id="recordBtn">Anza kurekodi</button>
+    <button id="stopRecBtn" class="secondary" disabled>Simamisha Rekodi</button>
+    <div id="recStatus" class="small">Hujarekodi bado</div>
+  </div>
+
+  <label>Presets (bonyeza)</label>
+  <div class="preset-grid">
+    <button data-preset="child_f">Mtoto (kike)</button>
+    <button data-preset="child_m">Mtoto (kiume)</button>
+    <button data-preset="female">Mwanamke</button>
+    <button data-preset="male">Mwanaume</button>
+    <button data-preset="robot">Robot (vichwa)</button>
+    <button data-preset="none">Asili</button>
+  </div>
+
+  <div class="controls">
+    <div>
+      <label>Pitch (semitones) <span id="pitchVal">0</span></label>
+      <input id="pitch" type="range" min="-12" max="12" step="1" value="0">
+      <div class="small">Negative = sauti nzito, Positive = sauti kali (mtoto).</div>
+    </div>
+    <div>
+      <label>Speed / Tempo <span id="speedVal">1.00</span>x</label>
+      <input id="speed" type="range" min="0.5" max="2.0" step="0.01" value="1">
+      <div class="small">0.5 = polepole, 1 = kawaida, &gt;1 = haraka</div>
+    </div>
+  </div>
+
+  <div class="row" style="margin-top:12px">
+    <button id="playBtn">Play (Process & Play)</button>
+    <button id="stopBtn" class="secondary" disabled>Stop</button>
+    <button id="renderBtn" class="secondary">Render & Download WAV</button>
+  </div>
+
+  <div class="preview" style="margin-top:12px">
+    <label>Player preview (original / processed)</label>
+    <audio id="player" controls></audio>
+  </div>
+
+  <div id="status" class="status"></div>
+  <div class="note">Kumbuka: processing inaweza kuchukua sekunde chache kwa faili ndefu. Bonyeza Play kwanza ili uanzishe AudioContext.</div>
+</div>
+
+<script>
+/*
+  KAVISHE VOICE LAB v3
+  - Uses soundtouch-js to perform pitch shifting independent of tempo.
+  - Strategy:
+      * Load file into AudioBuffer (sourceBuffer).
+      * When user hits Play, run SoundTouch SimpleFilter to process audio
+        with desired pitch (as rate) and tempo (1 for unchanged).
+      * Build a new AudioBuffer from processed samples and play it.
+  - Limitations:
+      * Very long files take longer to process.
+      * Mobile browsers may pause processing if tab is backgrounded.
+*/
+
+let audioCtx = null; // create on user gesture
+let sourceBuffer = null;
+let processedBuffer = null; // AudioBuffer after pitch/time processing
+let currentSourceNode = null;
+
+let pitch = 0, speed = 1.0;
+let mediaRecorder = null, recordedChunks = [];
+
+const fileInput = document.getElementById('fileInput');
+const recordBtn = document.getElementById('recordBtn');
+const stopRecBtn = document.getElementById('stopRecBtn');
+const recStatus = document.getElementById('recStatus');
+const pitchEl = document.getElementById('pitch');
+const pitchVal = document.getElementById('pitchVal');
+const speedEl = document.getElementById('speed');
+const speedVal = document.getElementById('speedVal');
+const playBtn = document.getElementById('playBtn');
+const stopBtn = document.getElementById('stopBtn');
+const renderBtn = document.getElementById('renderBtn');
+const player = document.getElementById('player');
+const presetButtons = document.querySelectorAll('.preset-grid button');
+const statusEl = document.getElementById('status');
+
+function ensureAudioCtx(){
+  if(!audioCtx){
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    console.log('AudioContext created');
+  }
+}
+
+pitchEl.addEventListener('input', ()=>{
+  pitch = Number(pitchEl.value);
+  pitchVal.textContent = pitchEl.value;
+});
+speedEl.addEventListener('input', ()=>{
+  speed = Number(speedEl.value);
+  speedVal.textContent = Number(speedEl.value).toFixed(2);
+});
+
+presetButtons.forEach(btn=>{
+  btn.addEventListener('click', ()=>{
+    const p = btn.getAttribute('data-preset');
+    if(p==='none'){ pitchEl.value=0; speedEl.value=1; }
+    else if(p==='child_f'){ pitchEl.value=8; speedEl.value=1; }
+    else if(p==='child_m'){ pitchEl.value=6; speedEl.value=1; }
+    else if(p==='female'){ pitchEl.value=3; speedEl.value=1; }
+    else if(p==='male'){ pitchEl.value=-3; speedEl.value=1; }
+    else if(p==='robot'){ pitchEl.value=0; speedEl.value=0.95; }
+    pitch = Number(pitchEl.value); pitchVal.textContent = pitchEl.value;
+    speed = Number(speedEl.value); speedVal.textContent = Number(speedEl.value).toFixed(2);
+    status('Preset applied: ' + p);
+  });
+});
+
+// Load uploaded file
+fileInput.addEventListener('change', async (ev)=>{
+  const file = ev.target.files[0];
+  if(!file) return;
+  ensureAudioCtx();
+  status('Loading ' + file.name + ' ...');
+  try{
+    const arr = await file.arrayBuffer();
+    // decodeAudioData needs to be run on audioCtx
+    sourceBuffer = await audioCtx.decodeAudioData(arr.slice(0));
+    processedBuffer = null; // invalidate previous processed result
+    status('File loaded: ' + file.name + ' (' + (sourceBuffer.duration.toFixed(2)) + 's)');
+    // set player to original for quick listen
+    player.src = URL.createObjectURL(file);
+    player.load();
+  }catch(err){
+    console.error(err);
+    status('Imeshindikana ku-load audio: ' + (err.message || err));
+  }
+});
+
+// Recording from mic
+recordBtn.addEventListener('click', async ()=>{
+  try{
+    const stream = await navigator.mediaDevices.getUserMedia({ audio:true });
+    mediaRecorder = new MediaRecorder(stream);
+    recordedChunks = [];
+    mediaRecorder.ondataavailable = e=>{ if(e.data && e.data.size>0) recordedChunks.push(e.data); };
+    mediaRecorder.onstop = async ()=>{
+      const blob = new Blob(recordedChunks,{type:'audio/webm'});
+      ensureAudioCtx();
+      const arr = await blob.arrayBuffer();
+      sourceBuffer = await audioCtx.decodeAudioData(arr.slice(0));
+      processedBuffer = null;
+      recStatus.textContent = 'Recording loaded';
+      status('Recording loaded (' + sourceBuffer.duration.toFixed(2) + 's)');
+      player.src = URL.createObjectURL(blob);
+      player.load();
+    };
+    mediaRecorder.start();
+    recStatus.textContent = 'Recording...';
+    recordBtn.disabled = true;
+    stopRecBtn.disabled = false;
+  }catch(e){
+    console.error(e);
+    status('Recording fail: ' + e.message);
+  }
+});
+
+stopRecBtn.addEventListener('click', ()=>{
+  if(mediaRecorder && mediaRecorder.state === 'recording') mediaRecorder.stop();
+  recordBtn.disabled = false;
+  stopRecBtn.disabled = true;
+});
+
+// Helper: status
+function status(msg){ statusEl.textContent = msg; console.log(msg); }
+
+// PROCESSING: use soundtouch.SimpleFilter to apply pitch independent of tempo
+// We'll implement function that processes sourceBuffer and returns a new AudioBuffer.
+async function processWithSoundTouch(srcBuffer, semitones, tempo){
+  // semitones: integer (positive -> up)
+  // tempo: playback tempo multiplier (1 = same)
+  return new Promise((resolve, reject)=>{
+    try{
+      const numChannels = srcBuffer.numberOfChannels;
+      const sampleRate = srcBuffer.sampleRate;
+
+      // create a SoundTouch with base sampleRate
+      const st = new soundtouch.SoundTouch(sampleRate);
+
+      // pitch shift factor (we want pitch change without changing tempo).
+      // Approach: set st.pitch to pitchFactor and st.tempo to tempo
+      // pitchFactor = 2^(semitones/12)
+      const pitchFactor = Math.pow(2, semitones/12);
+      st.pitch = pitchFactor;
+      st.tempo = tempo;
+
+      // We will feed interleaved samples into SimpleFilter which expects a source
+      // Create source supply that SimpleFilter can pull from using getChannelData
+      // soundtouch.SimpleFilter requires an input "bufferSource" that supports extract.
+      // Use soundtouch.SoundTouch's SimpleFilter wrapper which accepts WebAudio bufferSource like object.
+
+      // We need to create a "BufferSource" object that SimpleFilter can read from.
+      // The library provides soundtouch.BufferSource; but in some builds it's referenced as soundtouch.Source.
+      // Simpler: use soundtouch.getWebAudioNode is not available in CDN build, so we'll implement reading per-channel.
+
+      // We'll make a wrapper similar to examples: a SimpleFilter expects a source with extract method
+      // However the dist build includes soundtouch.SimpleFilter that can wrap a BufferSource
+      // We'll create a fake bufferSource using soundtouch.BufferSource (if available) else fallback.
+
+      // Prepare interleaved Float32Array from channels
+      const length = srcBuffer.length;
+      const interleaved = new Float32Array(length * numChannels);
+      for(let i=0;i<length;i++){
+        for(let ch=0; ch<numChannels; ch++){
+          interleaved[i*numChannels + ch] = srcBuffer.getChannelData(ch)[i];
+        }
+      }
+
+      // Create an offline "Source" object expected by SimpleFilter
+      const bufferSource = {
+        extract: function(target, numFrames, position){
+          // not used by SimpleFilter constructor; SimpleFilter creates internal buffers.
+          return 0;
+        }
+      };
+
+      // The soundtouch.SimpleFilter constructor can accept an object from soundtouch.BufferSource
+      // Try to use soundtouch.BufferSource (present in dist)
+      let stBufferSource = null;
+      if(typeof soundtouch.BufferSource !== 'undefined'){
+        // create a buffer-like structure per channel arrays
+        const channels = [];
+        for(let ch=0; ch<numChannels; ch++){
+          channels.push(srcBuffer.getChannelData(ch));
+        }
+        stBufferSource = new soundtouch.BufferSource(channels, sampleRate);
+      } else if(typeof soundtouch.getWebAudioNode !== 'undefined'){
+        // alternative - not likely here
+        stBufferSource = soundtouch.getWebAudioNode(srcBuffer);
+      } else {
+        // fallback: create simple mono BufferSource using first channel
+        const channels = [ srcBuffer.getChannelData(0) ];
+        stBufferSource = new soundtouch.BufferSource ? new soundtouch.BufferSource(channels, sampleRate) : null;
+      }
+
+      if(!stBufferSource){
+        // If BufferSource is not available in this build, fallback to simple pitch via playbackRate (not ideal)
+        // Build simple AudioBuffer with changed sample rate factor (pitch via resampling) as fallback
+        console.warn('soundtouch.BufferSource not present — using fallback resample trick (pitch affects speed).');
+        const fallbackFactor = pitchFactor; // will alter pitch+speed
+        const newLength = Math.floor(length / fallbackFactor);
+        const outBuffer = (audioCtx || new (window.AudioContext || window.webkitAudioContext)()).createBuffer(numChannels, newLength, sampleRate);
+        for(let ch=0; ch<numChannels; ch++){
+          const inData = srcBuffer.getChannelData(ch);
+          const out = outBuffer.getChannelData(ch);
+          for(let i=0;i<newLength;i++){
+            const idx = i * fallbackFactor;
+            const i0 = Math.floor(idx);
+            const frac = idx - i0;
+            const s0 = inData[i0] || 0;
+            const s1 = inData[i0+1] || 0;
+            out[i] = s0*(1-frac) + s1*frac;
+          }
+        }
+        resolve(outBuffer);
+        return;
+      }
+
+      // Now create the SimpleFilter with stBufferSource and soundtouch instance
+      const filter = new soundtouch.SimpleFilter(stBufferSource, st);
+
+      // We'll repeatedly call filter.extract(count) to get Float32Array chunks
+      const outSamples = []; // will hold interleaved floats
+      const BUFFER_SIZE = 1024 * numChannels;
+
+      while(true){
+        const extracted = filter.extract(1024); // returns Float32Array interleaved if BufferSource provided
+        if(!extracted || extracted.length === 0) break;
+        // extracted may be mono or interleaved; push it
+        outSamples.push(extracted);
+        // safety limit to avoid infinite loop
+        if(outSamples.length > 1000000) break;
+      }
+
+      if(outSamples.length === 0){
+        // nothing extracted — fallback to original
+        resolve(srcBuffer);
+        return;
+      }
+
+      // flatten extracted arrays
+      let totalLen = 0;
+      for(const a of outSamples) totalLen += a.length;
+      const flat = new Float32Array(totalLen);
+      let offset = 0;
+      for(const a of outSamples){
+        flat.set(a, offset);
+        offset += a.length;
+      }
+
+      // Now un-interleave to channels (we assume interleaved samples with numChannels)
+      const outFrameCount = Math.floor(flat.length / numChannels);
+      const outputBuffer = (audioCtx || new (window.AudioContext || window.webkitAudioContext)()).createBuffer(numChannels, outFrameCount, sampleRate);
+
+      for(let ch=0; ch<numChannels; ch++){
+        const channelData = outputBuffer.getChannelData(ch);
+        let j = 0;
+        for(let i=ch; i<flat.length; i+=numChannels){
+          channelData[j++] = flat[i];
+          if(j >= outFrameCount) break;
+        }
+      }
+
+      resolve(outputBuffer);
+    }catch(ex){
+      console.error('processWithSoundTouch error', ex);
+      reject(ex);
+    }
+  });
+}
+
+// Play processed audio (process on demand)
+playBtn.addEventListener('click', async ()=>{
+  ensureAudioCtx();
+  if(!sourceBuffer){ alert('Hakuna audio umeipakia'); return; }
+  playBtn.disabled = true;
+  stopBtn.disabled = false;
+  status('Processing audio (pitch=' + pitch + ' st, tempo=' + speed.toFixed(2) + ') ... (tafadhali subiri)');
+
+  try{
+    // If we already processed with same params, reuse
+    if(processedBuffer && processedBuffer._meta && processedBuffer._meta.pitch === pitch && processedBuffer._meta.speed === speed){
+      status('Using cached processed buffer — kucheza sasa');
+    } else {
+      processedBuffer = await processWithSoundTouch(sourceBuffer, pitch, speed);
+      processedBuffer._meta = { pitch: pitch, speed: speed };
+      status('Processing complete — kucheza sasa');
+    }
+
+    // Create source node and play
+    if(currentSourceNode){ try{ currentSourceNode.stop(); }catch(e){} currentSourceNode.disconnect(); currentSourceNode = null; }
+
+    currentSourceNode = audioCtx.createBufferSource();
+    currentSourceNode.buffer = processedBuffer;
+    currentSourceNode.connect(audioCtx.destination);
+    currentSourceNode.start(0);
+
+    // Also set player preview to processed WAV (for user to download or listen via <audio>)
+    const wavAb = audioBufferToWav(processedBuffer);
+    const blob = new Blob([wavAb], {type:'audio/wav'});
+    player.src = URL.createObjectURL(blob);
+    player.load();
+
+    currentSourceNode.onended = ()=>{
+      stopBtn.disabled = true;
+      playBtn.disabled = false;
+      status('Playback finished');
+      currentSourceNode = null;
+    };
+
+    status('Playing...');
+  }catch(err){
+    console.error(err);
+    status('Kosa wakati wa processing/kucheza: ' + (err.message || err));
+    playBtn.disabled = false;
+    stopBtn.disabled = true;
+  }
+});
+
+stopBtn.addEventListener('click', ()=>{
+  if(currentSourceNode){
+    try{ currentSourceNode.stop(); }catch(e){}
+    currentSourceNode.disconnect();
+    currentSourceNode = null;
+    status('Stopped');
+  }
+  stopBtn.disabled = true;
+  playBtn.disabled = false;
+});
+
+// Render & download processed WAV
+renderBtn.addEventListener('click', async ()=>{
+  ensureAudioCtx();
+  if(!sourceBuffer){ alert('Hakuna audio umeipakia'); return; }
+  status('Preparing WAV...');
+  try{
+    if(!processedBuffer || !processedBuffer._meta || processedBuffer._meta.pitch !== pitch || processedBuffer._meta.speed !== speed){
+      status('Processing audio for render (this may take a bit)...');
+      processedBuffer = await processWithSoundTouch(sourceBuffer, pitch, speed);
+      processedBuffer._meta = { pitch: pitch, speed: speed };
+    }
+    const wavAb = audioBufferToWav(processedBuffer);
+    const blob = new Blob([wavAb], {type:'audio/wav'});
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a'); a.href = url; a.download = 'kavishe_voice_processed.wav'; a.click();
+    status('WAV imeandaliwa na kupakuliwa');
+  }catch(err){
+    console.error(err);
+    status('Render failed: ' + (err.message || err));
+  }
+});
+
+// Convert AudioBuffer -> WAV (Float32 -> 16-bit PCM)
+function audioBufferToWav(buffer){
+  const numChannels = buffer.numberOfChannels;
+  const sampleRate = buffer.sampleRate;
+  const format = 1; // PCM
+  const bitsPerSample = 16;
+
+  const frames = buffer.length;
+  const bytesPerSample = bitsPerSample/8;
+  const blockAlign = numChannels * bytesPerSample;
+  const dataSize = frames * blockAlign;
+  const bufferLength = 44 + dataSize;
+  const ab = new ArrayBuffer(bufferLength);
+  const view = new DataView(ab);
+
+  let offset = 0;
+  function writeString(s){
+    for(let i=0;i<s.length;i++){
+      view.setUint8(offset, s.charCodeAt(i)); offset++;
+    }
+  }
+
+  writeString('RIFF');
+  view.setUint32(offset, 36 + dataSize, true); offset += 4;
+  writeString('WAVE');
+  writeString('fmt ');
+  view.setUint32(offset, 16, true); offset += 4; // Subchunk1Size
+  view.setUint16(offset, format, true); offset += 2; // AudioFormat
+  view.setUint16(offset, numChannels, true); offset += 2;
+  view.setUint32(offset, sampleRate, true); offset += 4;
+  view.setUint32(offset, sampleRate * blockAlign, true); offset += 4; // ByteRate
+  view.setUint16(offset, blockAlign, true); offset += 2;
+  view.setUint16(offset, bitsPerSample, true); offset += 2;
+  writeString('data');
+  view.setUint32(offset, dataSize, true); offset += 4;
+
+  // write samples interleaved
+  const interleaved = new Float32Array(frames * numChannels);
+  for(let ch=0; ch<numChannels; ch++){
+    const chData = buffer.getChannelData(ch);
+    for(let i=0;i<frames;i++){
+      interleaved[i*numChannels + ch] = chData[i];
+    }
+  }
+
+  // convert float to 16-bit PCM
+  let index = 44;
+  for(let i=0;i<interleaved.length;i++){
+    let s = Math.max(-1, Math.min(1, interleaved[i]));
+    view.setInt16(index, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
+    index += 2;
+  }
+
+  return ab;
+}
+
+</script>
+</body>
+</html>
